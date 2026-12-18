@@ -1364,13 +1364,14 @@ class Routes(unittest.TestCase):
 
 class DeleteTags(unittest.TestCase):
     """Several tags in one call: each digest goes through delete() once, with all its checks."""
-    def client(self, tags=None):
+    def client(self, tags=None, tag_delete=False):
         class C(FakeClient):
-            """A registry that forgets what is deleted. 1.36 and latest share the index a; certcheck is its child b; solo is d."""
+            """A registry that forgets what is deleted. 1.36 and latest share the index a; certcheck is its child b; solo is d.
+            A digest DELETE drops every tag on it. tag_delete: a tag DELETE removes that tag (registry:3), else it is 400 (registry:2)."""
             def __init__(self):
                 super().__init__()
-                self.m[D("d")] = (self.m[D("b")][0], IMG, D("d"))
-                self.refs, self.gone = tags or {"1.36": D("a"), "latest": D("a"), "certcheck": D("b"), "solo": D("d")}, set()
+                self.m[D("d")] = (self.m[D("b")][0].replace(b"}]}", b"},{}]}"), IMG, D("d"))  # its own bytes, so a PUT finds its digest
+                self.refs, self.gone = dict(tags or {"1.36": D("a"), "latest": D("a"), "certcheck": D("b"), "solo": D("d")}), set()
             delete_enabled = lambda self: True  # noqa: E731
             tags = lambda self, repo: [t for t, d in self.refs.items() if d not in self.gone]  # noqa: E731
 
@@ -1382,10 +1383,61 @@ class DeleteTags(unittest.TestCase):
 
             def call(self, method, path, headers=None, body=None, ok=(200,)):
                 super().call(method, path)
-                if method == "DELETE":
-                    self.gone.add(path.rsplit("/", 1)[1])
+                ref = path.rsplit("/", 1)[1]
+                if method == "DELETE" and ref not in self.m:
+                    if not tag_delete:
+                        raise R.RegistryError(400, "registry said 400 DIGEST_INVALID")
+                    self.refs.pop(ref)
+                elif method == "DELETE":
+                    self.gone.add(ref)
+                    self.refs = {t: d for t, d in self.refs.items() if d != ref}
+                elif method == "PUT":
+                    d = next(k for k, v in self.m.items() if v[0] == body)
+                    self.refs[ref], _ = d, self.gone.discard(d)
                 return 202, {}, b""
         return C()
+
+    def test_an_unselected_tag_on_the_digest_stays_registry_3(self):
+        c = self.client(tag_delete=True)
+        out = R.delete_tags(c, "test/busybox", ["latest"])
+        self.assertEqual((out[0]["status"], out[0]["deleted"]), ("deleted", []))
+        self.assertEqual([p for m, p in c.calls if m in ("DELETE", "PUT")], ["/v2/test/busybox/manifests/latest"])
+        self.assertEqual(c.refs["1.36"], D("a"))
+        self.assertNotIn("latest", c.refs)
+
+    def test_an_unselected_tag_on_the_digest_is_put_back_registry_2(self):
+        c = self.client()
+        out = R.delete_tags(c, "test/busybox", ["latest"], with_children=True)
+        self.assertEqual((out[0]["status"], out[0]["deleted"]), ("deleted", []))
+        self.assertEqual([(m, p.rsplit("/", 1)[1]) for m, p in c.calls if m in ("DELETE", "PUT")],
+                         [("DELETE", "latest"), ("DELETE", D("a")), ("PUT", "1.36")])  # no child goes: 1.36 still uses them
+        self.assertEqual((c.tags("test/busybox"), c.refs.get("latest")), (["certcheck", "solo", "1.36"], None))
+
+    def test_a_tag_delete_that_stops_part_way_names_what_went(self):
+        c = self.client({"a": D("d"), "b": D("d"), "c": D("d")}, tag_delete=True)
+        real = c.call
+
+        def second_fails(method, path, headers=None, body=None, ok=(200,)):
+            if path.endswith("/b"):
+                raise R.RegistryError(500, "registry said 500")
+            return real(method, path, headers, body, ok)
+        c.call = second_fails
+        out = R.delete_tags(c, "test/busybox", ["a", "b"])
+        self.assertEqual((out[0]["status"], out[0]["error"]), ("failed", "a removed, b not (registry said 500)"))
+        self.assertEqual(sorted(c.refs), ["b", "c"])
+
+    def test_a_kept_tag_that_cannot_be_put_back_is_named(self):
+        c = self.client({"a": D("d"), "b": D("d"), "c": D("d")})
+        put = c.call
+
+        def failing(method, path, headers=None, body=None, ok=(200,)):
+            if method == "PUT":
+                raise R.RegistryError(500, "registry said 500")
+            return put(method, path, headers, body, ok)
+        c.call = failing
+        out = R.delete_tags(c, "test/busybox", ["a"])
+        self.assertEqual(out[0]["status"], "failed")
+        self.assertIn("b, c could not be put back", out[0]["error"])
 
     def test_tags_on_one_digest_are_one_delete(self):
         c = self.client()
@@ -1448,8 +1500,8 @@ class DeleteTags(unittest.TestCase):
         cfg.poller = type("Poller", (), {"wake": lambda self: woken.append(1)})()
         get, post = S.routes(cfg)
         self.assertEqual(get["/api/config"]({})["maxBatch"], R.MAX_BATCH)  # the UI caps a selection at the same number
-        out = post["/api/delete-tags"]({"repo": "test/busybox", "tags": ["solo", "1.36"], "children": "true"})
-        self.assertEqual([r["status"] for r in out["results"]], ["deleted", "deleted"])
+        out = post["/api/delete-tags"]({"repo": "test/busybox", "tags": ["solo", "1.36", "latest"], "children": "true"})
+        self.assertEqual([r["status"] for r in out["results"]], ["deleted", "deleted", "deleted"])
         self.assertEqual(out["results"][1]["deleted"], [D("a")])  # the string "true" is not true
         self.assertEqual(woken, [1])
 
@@ -1980,6 +2032,8 @@ class MemClient:
         if method == "DELETE":
             if self.fail_delete:
                 raise R.RegistryError(self.fail_delete, "boom")
+            if not R.DIGEST_RE.fullmatch(ref):  # registry:2 deletes by digest only
+                raise R.RegistryError(400, "registry said 400 DIGEST_INVALID")
             self.store.pop(ref, None)
             self.tag_map[repo] = {t: d for t, d in self.tag_map[repo].items() if d != ref}
         elif method == "PUT":
@@ -2150,7 +2204,8 @@ class RecycleBin(unittest.TestCase):
     def test_bulk_delete_and_move_use_the_bin(self):
         out = R.delete_tags(self.c, "a/app", ["1"], bin=self.bin)
         self.assertEqual(out[0]["status"], "deleted")
-        self.assertEqual(sorted(e["tag"] for e in self.bin.list()), ["1", "latest"])  # the digest's other tag went too
+        self.assertEqual([e["tag"] for e in self.bin.list()], ["1"])  # the digest's other tag stays, so it is not in the bin
+        self.assertEqual(self.c.tag_map["a/app"], {"latest": self.digest})
         c2 = MemClient()
         d2 = c2.add("src", image_body(D("1")), IMG, ["x"])
         c2.blobs = {D("c"), D("1")}

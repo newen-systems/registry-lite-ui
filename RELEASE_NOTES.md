@@ -4,6 +4,12 @@ registry-lite-ui is a web UI for a plain `registry:2` that browses, copies, move
 
 `podman-compose up -d` with `compose.yml` (registry and UI), or `podman-compose -f compose.ui.yml up -d` with `REGISTRY_URL` set for a registry that already runs. `docker compose` works the same way. Pin `UI_IMAGE` to a version or a digest in your `.env`.
 
+## Changes in 0.3.19
+
+### Bug Fixes
+
+- **Delete selected** removed every tag on a selected tag's digest, not only the selected tags, because the registry deletes by digest. A tag you did not select now stays. On registry:3 the selected tags are removed by name and the manifest is untouched. On registry:2, which cannot remove a tag by name, the digest is deleted and its manifest put straight back under the tags you did not select: those tags are missing for that moment, and the Bin holds them until they are back. A tag that cannot be put back is named in the result, to restore from the Bin. When every tag on a digest is selected, the digest is deleted as before
+
 ## Changes in 0.3.18
 
 ### Bug Fixes
