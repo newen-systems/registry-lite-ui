@@ -335,11 +335,41 @@ def refuse_parents(parents, digest):
                               "deleting it would break that index. Delete or retag the index first.")[:MAX_MESSAGE])
 
 
-def delete(c, repo, digest, with_children=False, bin=None, untagged=False):
+def untag(c, repo, digest, data, mtype, tags, kept, bin=None):
+    """Remove only `tags` from digest and leave `kept` on it. registry:3 deletes a tag by name (OCI distribution 1.1).
+    registry:2 refuses that with 400, so the digest is deleted and its manifest put straight back under the kept tags: they
+    are missing between the two calls, and the Bin holds them until they are back. Returns [], since no manifest goes."""
+    record = bin.record(c, repo, digest, data, mtype, tags) if bin else None
+    try:
+        c.call("DELETE", f"/v2/{repo}/manifests/{tags[0]}", ok=(202,))
+    except RegistryError as e:
+        if e.status not in (400, 405):
+            if record and 400 <= e.status < 500:
+                bin.discard(record)
+            raise
+    else:
+        for t in tags[1:]:
+            c.call("DELETE", f"/v2/{repo}/manifests/{t}", ok=(202,))
+        return []
+    safety = bin.record(c, repo, digest, data, mtype, kept) if bin else None
+    c.call("DELETE", f"/v2/{repo}/manifests/{digest}", ok=(202,))
+    for i, t in enumerate(kept):
+        try:
+            c.call("PUT", f"/v2/{repo}/manifests/{t}", {"Content-Type": mtype}, data, ok=(201,))
+        except RegistryError as e:
+            raise RegistryError(e.status, f"{digest[:19]} was deleted but {', '.join(kept[i:])} could not be put back on it ({e.message}). "
+                                          "Restore them from the Bin.") from e
+    if safety:
+        bin.discard(safety)
+    return []
+
+
+def delete(c, repo, digest, with_children=False, bin=None, untagged=False, only=None):
     """Delete a manifest by digest. Refused (409) while a tagged index uses it as a child. With with_children, also
     delete index children no other tagged manifest in the repo uses. A bin (see bin.py) is told what goes, after the checks
     and before the first DELETE, so the manifest can be put back; it forgets the record if the first DELETE is refused.
-    untagged: refused (409) when a tag points at the digest, for the delete of an image the storage scan found untagged."""
+    untagged: refused (409) when a tag points at the digest, for the delete of an image the storage scan found untagged.
+    only: the tags asked for. When other tags also point at digest, only these go (see untag) and the manifest stays."""
     check_repo(repo)
     if not DIGEST_RE.fullmatch(digest):
         raise RegistryError(400, "delete takes a digest")
@@ -352,6 +382,12 @@ def delete(c, repo, digest, with_children=False, bin=None, untagged=False):
     refuse_parents(parents, digest)
     if untagged and same:
         raise RegistryError(409, f"not untagged any more: {', '.join(same[:5])} now point{'s' if len(same) == 1 else ''} at it")
+    if only is not None:
+        keep, mine = [t for t in same if t not in only], [t for t in same if t in only]
+        if not mine:
+            raise RegistryError(409, f"none of the tags asked for points at {digest[:19]} any more")
+        if keep:
+            return untag(c, repo, digest, data, mtype, mine, keep, bin)
     gone = [digest, *sorted(orphans - kept)]
     record = bin.record(c, repo, digest, data, mtype, same) if bin else None
     removed = 0
@@ -393,21 +429,22 @@ def delete_untagged(c, repo, digests, listed, bin=None):
 
 
 def delete_tags(c, repo, tags, with_children=False, bin=None):
-    """Delete the digests of several tags, one delete() each with all its checks, indexes first. Returns one result per tag:
-    deleted, skipped (the tag is already gone) or failed with the reason. Tags that share a digest are one delete: the
-    later ones get the same result, naming the tag it went with. A tagged index child is never removed with_children,
-    as another tag keeps it."""
+    """Delete several tags, one delete() each with all its checks, indexes first. Returns one result per tag: deleted,
+    skipped (the tag is already gone) or failed with the reason. Tags that share a digest are one delete: the later ones get
+    the same result, naming the tag it went with. A tag not asked for keeps its digest: only the asked tags are removed from
+    it (see untag). A tagged index child is never removed with_children, as another tag keeps it."""
     check_repo(repo)
     if not isinstance(tags, list) or not 0 < len(tags) <= MAX_BATCH or not all(isinstance(t, str) and TAG_RE.fullmatch(t) for t in tags):
         raise RegistryError(400, f"tags must be a list of 1 to {MAX_BATCH} tag names")
     if not c.delete_enabled():
         raise RegistryError(405, DELETE_OFF)
     heads = {}
-    for tag in dict.fromkeys(tags):  # all read first, since a delete removes every tag on its digest; a repeated tag is one item
+    for tag in dict.fromkeys(tags):  # all read first, so tags that share a digest are one delete; a repeated tag is one item
         try:
             heads[tag] = c.manifest(repo, tag, head=True)[1:]
         except RegistryError as e:
             heads[tag] = e
+    asked = {t for t, h in heads.items() if not isinstance(h, RegistryError)}  # only these go: an unselected tag on the same digest stays
     done, out = {}, {}  # done: digest -> the result of its one delete
     # Indexes go first: a selected child of a selected index is refused (409) while the index is still there.
     for tag in sorted(heads, key=lambda t: isinstance(heads[t], RegistryError) or heads[t][0] not in INDEX_TYPES):
@@ -421,7 +458,7 @@ def delete_tags(c, repo, tags, with_children=False, bin=None):
             out[tag] = {"tag": tag, "digest": digest, "status": first["status"], **({"error": first["error"]} if "error" in first else {"with": first["tag"]})}
             continue
         try:
-            done[digest] = {"tag": tag, "digest": digest, "status": "deleted", "deleted": delete(c, repo, digest, with_children, bin)}
+            done[digest] = {"tag": tag, "digest": digest, "status": "deleted", "deleted": delete(c, repo, digest, with_children, bin, only=asked)}
         except RegistryError as e:
             done[digest] = {"tag": tag, "digest": digest, "status": "failed", "error": e.message}
         out[tag] = done[digest]

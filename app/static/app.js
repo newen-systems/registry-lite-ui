@@ -2243,7 +2243,7 @@ function chipsOf(tags) {
   return el("div", { className: "tagchips" }, ...shown, ...(tags.length > MAX_NAMED ? [el("span", { className: "mut", textContent: `and ${tags.length - MAX_NAMED} more` })] : []));
 }
 const namesOf = (tags) => tags.slice(0, MAX_NAMED).join(", ") + (tags.length > MAX_NAMED ? ` and ${tags.length - MAX_NAMED} more` : "");
-// What deleting by digest does to the tag list the pane holds: tags not picked that go too, and picked tags that share one digest.
+// Tags not picked that share a digest with a picked one (they stay: only the picked tags go), and picked tags that share one digest.
 function sharedDigests(n, picked) {
   const names = new Set(picked.map((t) => t.tag)), digests = new Set(picked.map((t) => t.digest));
   const extra = n.tagList.filter((t) => digests.has(t.digest) && !names.has(t.tag)).map((t) => t.tag);
@@ -2259,20 +2259,19 @@ function confirmDeleteTags(n, picked) {
     const anyIndex = picked.some((t) => t.index);
     const sw = el("button", { type: "button", role: "switch", className: "switch", "aria-labelledby": "b-sw", "aria-checked": "false",
       onclick: () => { children = !children; sw.setAttribute("aria-checked", String(children)); } });
-    const total = picked.length + extra.length;
     const go = el("button", { type: "button", className: "primary dangerfill", textContent: `Delete ${plural(picked.length, "tag")}` });
     go.onclick = () => { result = { children }; dlg.close(); };
     const cancel = el("button", { type: "button", textContent: "Cancel", onclick: () => dlg.close() });
     const warn = [];
     // Every tag in the repository goes (select all is one click away): the name has to be typed before Delete is enabled.
-    const everything = total > 1 && total >= n.tagList.length;
+    const everything = picked.length > 1 && picked.length >= n.tagList.length;
     const typed = el("input", { type: "text", autocomplete: "off", spellcheck: false, "aria-label": `Type ${n.path} to confirm`, oninput: () => { go.disabled = typed.value.trim() !== n.path; } });
     if (everything) {
       go.disabled = true;
-      warn.push(el("p", { className: "dlg-warn", role: "alert", textContent: `This deletes every tag in ${n.path} (${plural(total, "tag")}), so nothing is left in the repository.` }),
+      warn.push(el("p", { className: "dlg-warn", role: "alert", textContent: `This deletes every tag in ${n.path} (${plural(picked.length, "tag")}), so nothing is left in the repository.` }),
         el("label", { className: "confirmname" }, "Type ", el("code", { textContent: n.path }), " to confirm ", typed));
     }
-    if (extra.length) warn.push(el("p", { className: "dlg-warn", role: "alert", textContent: `The registry deletes by digest, so ${plural(extra.length, "tag")} you did not select ${extra.length === 1 ? "goes" : "go"} too, sharing a digest with a selected tag: ${namesOf(extra)}.` }));
+    if (extra.length) warn.push(el("p", { className: "dlg-warn", textContent: `${plural(extra.length, "tag")} you did not select ${extra.length === 1 ? "shares" : "share"} a digest with a selected tag and ${extra.length === 1 ? "stays" : "stay"}: ${namesOf(extra)}. On registry:2, which deletes by digest only, the digest is deleted and put straight back under ${extra.length === 1 ? "it" : "them"}, so ${extra.length === 1 ? "it is" : "they are"} missing for a moment.` }));
     for (const g of groups.slice(0, 5)) warn.push(el("p", { className: "dlg-warn", textContent: `${g.length === 2 ? g.join(" and ") : namesOf(g)} share one digest. It is deleted once, and each of them is reported deleted.` }));
     if (groups.length > 5) warn.push(el("p", { className: "dlg-warn", textContent: `${groups.length - 5} more groups of selected tags share a digest.` }));
     const dlg = el("dialog", { className: "settings transfer", "aria-labelledby": "b-title", "aria-describedby": "b-scope" },
@@ -2280,7 +2279,7 @@ function confirmDeleteTags(n, picked) {
         el("button", { type: "button", className: "iconbtn", "aria-label": "Close", onclick: () => dlg.close() }, icon("close"))),
       el("div", { className: "sbody" },
         el("div", { className: "srccard" }, el("div", { className: "srcname" }, el("span", { className: "ico" }, icon("whale", "whale")), el("code", { textContent: n.path })),
-          el("div", { className: "srcmeta mut" }, el("span", { textContent: `${plural(picked.length, "tag")} selected` }), el("span", { textContent: `${plural(new Set(picked.map((t) => t.digest)).size, "digest")}` }), el("span", { textContent: `${plural(total, "tag")} removed in all` }))),
+          el("div", { className: "srcmeta mut" }, el("span", { textContent: `${plural(picked.length, "tag")} selected` }), el("span", { textContent: `${plural(new Set(picked.map((t) => t.digest)).size, "digest")}` }))),
         ...warn,
         el("p", { className: "scope", id: "b-scope", textContent: `Deletes the manifest of each tag from ${n.path} only, with the same checks as a single delete. Other repositories are not affected.` }),
         el("div", { className: "xlabel", textContent: "Selected tags" }), chipsOf(picked.map((t) => t.tag)),
