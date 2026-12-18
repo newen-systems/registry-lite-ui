@@ -348,8 +348,11 @@ def untag(c, repo, digest, data, mtype, tags, kept, bin=None):
                 bin.discard(record)
             raise
     else:
-        for t in tags[1:]:
-            c.call("DELETE", f"/v2/{repo}/manifests/{t}", ok=(202,))
+        for i, t in enumerate(tags[1:], 1):
+            try:
+                c.call("DELETE", f"/v2/{repo}/manifests/{t}", ok=(202,))
+            except RegistryError as e:
+                raise RegistryError(e.status, f"{', '.join(tags[:i])} removed, {', '.join(tags[i:])} not ({e.message})") from e
         return []
     safety = bin.record(c, repo, digest, data, mtype, kept) if bin else None
     c.call("DELETE", f"/v2/{repo}/manifests/{digest}", ok=(202,))

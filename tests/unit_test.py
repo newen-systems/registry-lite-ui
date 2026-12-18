@@ -1413,6 +1413,19 @@ class DeleteTags(unittest.TestCase):
                          [("DELETE", "latest"), ("DELETE", D("a")), ("PUT", "1.36")])  # no child goes: 1.36 still uses them
         self.assertEqual((c.tags("test/busybox"), c.refs.get("latest")), (["certcheck", "solo", "1.36"], None))
 
+    def test_a_tag_delete_that_stops_part_way_names_what_went(self):
+        c = self.client({"a": D("d"), "b": D("d"), "c": D("d")}, tag_delete=True)
+        real = c.call
+
+        def second_fails(method, path, headers=None, body=None, ok=(200,)):
+            if path.endswith("/b"):
+                raise R.RegistryError(500, "registry said 500")
+            return real(method, path, headers, body, ok)
+        c.call = second_fails
+        out = R.delete_tags(c, "test/busybox", ["a", "b"])
+        self.assertEqual((out[0]["status"], out[0]["error"]), ("failed", "a removed, b not (registry said 500)"))
+        self.assertEqual(sorted(c.refs), ["b", "c"])
+
     def test_a_kept_tag_that_cannot_be_put_back_is_named(self):
         c = self.client({"a": D("d"), "b": D("d"), "c": D("d")})
         put = c.call
